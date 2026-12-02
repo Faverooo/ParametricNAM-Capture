@@ -43,6 +43,7 @@ public:
     void exportDataset(bool normalise = false) const;
     void setSendDb(double);
     bool hasCalibration() const { return !calibration.isEmpty(); }
+    bool readyToExport() const { return hasCalibration() && completed() == int(points.size()); }
     std::vector<float> stimulus() const;
     int completed() const;
     juce::String pointLabel(size_t index) const;

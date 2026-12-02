@@ -2,8 +2,12 @@ cmake_minimum_required(VERSION 3.22)
 project(ParametricNAMCapture VERSION 0.1.0 LANGUAGES C CXX)
 set(PNAM_RELEASE_TAG "" CACHE STRING "Release tag used for update notifications")
 set(PNAM_BUILD_VERSION "${PROJECT_VERSION}")
+set(PNAM_IS_PRERELEASE false)
 if(PNAM_RELEASE_TAG MATCHES "^v([0-9]+[.][0-9]+[.][0-9]+)([-+][0-9A-Za-z.+-]+)?$")
     set(PNAM_BUILD_VERSION "${CMAKE_MATCH_1}")
+    if(CMAKE_MATCH_2 MATCHES "^-")
+        set(PNAM_IS_PRERELEASE true)
+    endif()
 endif()
 
 
@@ -27,7 +31,8 @@ juce_add_gui_app(ParametricNAMCapture PRODUCT_NAME "ParametricNAM Capture"
                  MICROPHONE_PERMISSION_TEXT "Capture the amplifier microphone and audio interface loopback.")
 target_sources(ParametricNAMCapture PRIVATE Source/Main.cpp Source/Capture.cpp Source/Session.cpp)
 target_compile_features(ParametricNAMCapture PRIVATE cxx_std_20)
-target_compile_definitions(ParametricNAMCapture PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=1 PNAM_BUILD_VERSION="${PNAM_BUILD_VERSION}")
+target_compile_definitions(ParametricNAMCapture PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=1
+    PNAM_BUILD_VERSION="${PNAM_BUILD_VERSION}" PNAM_IS_PRERELEASE=${PNAM_IS_PRERELEASE})
 target_link_libraries(ParametricNAMCapture PRIVATE juce::juce_audio_utils)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

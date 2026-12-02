@@ -55,6 +55,21 @@ int gridSteps(const Control& control)
     return int(std::lround((control.maximum - control.minimum) / control.step));
 }
 
+bool validPnamRange(const Control& control)
+{
+    constexpr auto limit = double(std::numeric_limits<float>::max());
+    const std::array values{control.minimum, control.maximum, control.step, control.initial,
+                            control.modelMinimum, control.modelMaximum};
+    if (!std::all_of(values.begin(), values.end(), [limit](double value) { return std::abs(value) <= limit; }))
+        return false;
+
+    const auto minimum = static_cast<float>(control.minimum);
+    const auto maximum = static_cast<float>(control.maximum);
+    const auto initial = static_cast<float>(control.initial);
+    return minimum < maximum && double(maximum) - minimum <= limit && minimum <= initial && initial <= maximum
+        && static_cast<float>(control.step) > 0.0f && static_cast<float>(control.modelMinimum) < static_cast<float>(control.modelMaximum);
+}
+
 var controlsJson(const std::vector<Control>& controls)
 {
     juce::Array<var> entries;
@@ -156,8 +171,11 @@ std::vector<Control> parseControls(const juce::String& text)
         const double roundedSteps = std::round(steps);
         if (roundedSteps < 1 || roundedSteps > 100000 || std::abs(steps - roundedSteps) > 1e-7)
             throw std::runtime_error("Each range must contain between 1 and 100000 whole steps.");
-        controls.push_back({columns[0], columns[1], minimum, maximum, step, (minimum + maximum) / 2,
-                            modelMinimum, modelMaximum});
+        Control control{columns[0], columns[1], minimum, maximum, step, std::midpoint(minimum, maximum),
+                        modelMinimum, modelMaximum};
+        if (!validPnamRange(control))
+            throw std::runtime_error("Control ranges and step must be representable in PNAM: " + columns[0].toStdString());
+        controls.push_back(std::move(control));
     }
     if (controls.empty() || controls.size() > 8)
         throw std::runtime_error("Provide between one and eight controls.");
@@ -477,7 +495,7 @@ std::vector<Point> plan(const std::vector<Control>& controls, const std::vector<
 Session Session::create(const juce::File& folder, juce::String name, std::vector<Control> controls,
                         std::vector<Point> points, const std::vector<float>& input, double sendDb, bool microphoneOnly)
 {
-    if (name.trim().isEmpty() || sendDb > 0 || sendDb < -60)
+    if (name.trim().isEmpty() || !std::isfinite(sendDb) || sendDb > 0 || sendDb < -60)
         throw std::runtime_error("Provide an amplifier name and a send level from -60 to 0 dB.");
     if (folder.exists())
         throw std::runtime_error("Choose a new session folder.");
@@ -504,6 +522,75 @@ bool hasVerifiedTiming(const juce::File& recording)
     return file.existsAsFile() && juce::JSON::parse(file.loadFileAsString(), metadata).wasOk()
         && metadata.isObject() && metadata["sync_verified"].isBool() && bool(metadata["sync_verified"]);
 }
+
+bool isExportId(const juce::String& id)
+{
+    return id.length() == 32 && id.containsOnly("0123456789abcdefABCDEF");
+}
+
+void removePreviousExport(const juce::File& destination, const var& manifest, const juce::String& sessionName)
+{
+    if (!manifest.isObject() || manifest["capture_session"].toString() != sessionName)
+        return;
+    const auto reference = manifest["x"].toString();
+    const auto id = reference.upToFirstOccurrenceOf("/", false, false);
+    if (!isExportId(id) || reference != id + "/reference.wav")
+        return;
+    const auto previous = destination.getChildFile(id);
+    if (!previous.isDirectory() || previous.isSymbolicLink())
+        return;
+
+    const auto previousReference = previous.getChildFile("reference.wav");
+    if (!previousReference.isDirectory())
+        previousReference.deleteFile();
+    for (const auto* split : {"train", "test"})
+    {
+        if (const auto* takes = manifest[split].getArray())
+            for (const auto& take : *takes)
+            {
+                const auto number = take["id"].toString();
+                if (number.isEmpty() || !number.containsOnly("0123456789"))
+                    continue;
+                for (const auto* kind : {"x", "y"})
+                {
+                    const auto name = number + (kind[0] == 'x' ? "-input.wav" : "-target.wav");
+                    if (take[kind].toString() == id + "/" + name)
+                    {
+                        auto wav = previous.getChildFile(name);
+                        if (!wav.isDirectory())
+                            wav.deleteFile();
+                    }
+                }
+            }
+    }
+    if (previous.findChildFiles(juce::File::findFilesAndDirectories, false).isEmpty())
+        previous.deleteFile();
+}
+
+void recoverExport(const juce::File& journalFile, const juce::File& destination, const var& currentManifest,
+                   const juce::String& sessionName)
+{
+    if (!journalFile.existsAsFile())
+        return;
+    const auto journal = readJson(journalFile);
+    const auto id = journal["export_id"].toString();
+    if (!isExportId(id))
+        throw std::runtime_error("Invalid pending export record.");
+    if (currentManifest["x"].toString() == id + "/reference.wav")
+    {
+        const auto& previous = journal["previous_manifest"];
+        if (previous["x"].toString() != currentManifest["x"].toString())
+            removePreviousExport(destination, previous, sessionName);
+    }
+    else
+    {
+        const auto incomplete = destination.getChildFile(id);
+        if (incomplete.isSymbolicLink() || !incomplete.deleteRecursively())
+            throw std::runtime_error("Cannot remove the incomplete export.");
+    }
+    if (!journalFile.deleteFile())
+        throw std::runtime_error("Cannot clear the pending export record.");
+}
 } // namespace
 
 Session Session::open(const juce::File& folder)
@@ -521,15 +608,31 @@ Session Session::open(const juce::File& folder)
     if (start < 0 || start > 240 * sampleRate)
         throw std::runtime_error("Invalid calibration offset.");
     result.calibrationStart = size_t(start);
-    if (result.hasCalibration() && !revision(folder, result.calibration).getChildFile("input.wav").existsAsFile())
+    const auto stimulusLength = wavLength(folder.getChildFile("stimulus.wav"));
+    if (result.hasCalibration())
     {
-        result.calibration.clear();
-        result.calibrationStart = 0;
+        const auto calibrationInput = revision(folder, result.calibration).getChildFile("input.wav");
+        try
+        {
+            const auto length = wavLength(calibrationInput);
+            if (result.calibrationStart + length > stimulusLength)
+                throw std::runtime_error("Calibration WAV does not fit the stimulus.");
+        }
+        catch (const std::runtime_error&)
+        {
+            result.calibration.clear();
+            result.calibrationStart = 0;
+        }
     }
     for (const auto& c : *doc["controls"].getArray())
-        result.controls.push_back({c["id"].toString(), c["label"].toString(), double(c["min"]), double(c["max"]),
-                                   double(c["capture_step"]), double(c["default"]), double(c["model_min"]),
-                                   double(c["model_max"])});
+    {
+        Control control{c["id"].toString(), c["label"].toString(), double(c["min"]), double(c["max"]),
+                        double(c["capture_step"]), double(c["default"]), double(c["model_min"]),
+                        double(c["model_max"])};
+        if (!validPnamRange(control))
+            throw std::runtime_error("Control ranges and step must be representable in PNAM: " + control.id.toStdString());
+        result.controls.push_back(std::move(control));
+    }
     for (const auto& p : *doc["points"].getArray())
     {
         Point point;
@@ -542,13 +645,21 @@ Session Session::open(const juce::File& folder)
         if (point.recording.isNotEmpty())
         {
             const auto take = revision(folder, point.recording);
-            if (!take.getChildFile("input.wav").existsAsFile() || !take.getChildFile("target.wav").existsAsFile()
-                || (result.microphoneOnly && !hasVerifiedTiming(take)))
+            try
+            {
+                if (wavLength(take.getChildFile("input.wav")) != stimulusLength
+                    || wavLength(take.getChildFile("target.wav")) != stimulusLength
+                    || (result.microphoneOnly && !hasVerifiedTiming(take)))
+                    point.recording.clear();
+            }
+            catch (const std::runtime_error&)
+            {
                 point.recording.clear();
+            }
         }
         result.points.push_back(std::move(point));
     }
-    if (result.controls.empty() || result.points.empty() || result.sendDb > 0 || result.sendDb < -60)
+    if (result.controls.empty() || result.points.empty() || !std::isfinite(result.sendDb) || result.sendDb > 0 || result.sendDb < -60)
         throw std::runtime_error("Invalid capture session.");
     return result;
 }
@@ -611,10 +722,7 @@ void Session::calibrate(const Recording& recording, const Analysed& analysed, si
         if (compareAligned(original, originalStart, analysed.input, stimulusStart) > 0.12)
             throw std::runtime_error("The calibration differs from the original. Restore the interface levels and routing.");
         if (hasCalibration())
-        {
-            writeCapture(recording, analysed);
             return;
-        }
     }
     const auto id = writeCapture(recording, analysed);
     const auto old = calibration;
@@ -653,8 +761,11 @@ void Session::setSendDb(double db)
 
 void Session::saveTake(size_t index, const Recording& recording, const Analysed& analysed, bool acceptQuietMic)
 {
+    auto& point = points.at(index);
     if (microphoneOnly != !recording.sent.empty() || !analysed.syncVerified)
         throw std::runtime_error("Take routing or timing could not be verified.");
+    if (analysed.input.size() != analysed.target.size())
+        throw std::runtime_error("The input and target have different lengths. Record this take again.");
     requireUsable(analysed, !acceptQuietMic);
     if (!hasCalibration())
         throw std::runtime_error("Run calibration before recording a take.");
@@ -662,14 +773,14 @@ void Session::saveTake(size_t index, const Recording& recording, const Analysed&
     if (compareAligned(reference, calibrationStart, analysed.input, 0) > 0.12)
         throw std::runtime_error("The loopback differs from calibration. Check routing and interface levels.");
     const auto firstRecorded = std::find_if(points.begin(), points.end(),
-        [](const Point& point) { return point.recording.isNotEmpty(); });
+        [&point](const Point& candidate) { return &candidate != &point && candidate.recording.isNotEmpty(); });
     if (firstRecorded != points.end())
     {
         const auto previous = readWav(revision(folder, firstRecorded->recording).getChildFile("input.wav"));
         if (relativeInputError(previous, analysed.input) > 0.12)
             throw std::runtime_error("The full loopback differs from earlier takes. Check routing and interface levels.");
     }
-    auto& current = points.at(index).recording;
+    auto& current = point.recording;
     const auto old = current;
     current = writeCapture(recording, analysed);
     try { save(); }
@@ -694,10 +805,24 @@ juce::String Session::pointLabel(size_t index) const
 
 void Session::exportDataset(bool normalise) const
 {
-    if (!hasCalibration() || completed() != int(points.size()))
+    if (!readyToExport())
         throw std::runtime_error("Record all planned takes before exporting.");
+    juce::InterProcessLock exportLock("ParametricNAM-Capture-export-" + juce::String::toHexString(folder.getFullPathName().hashCode64()));
+    if (!exportLock.enter(0))
+        throw std::runtime_error("This capture session is already being exported.");
+    const juce::ScopeGuard releaseExportLock{[&] { exportLock.exit(); }};
     const auto destination = folder.getChildFile("dataset");
     createDirectory(destination);
+    const auto manifestFile = destination.getChildFile("manifest.json");
+    const auto journalFile = folder.getChildFile(".export-pending.json");
+    var previousManifest;
+    if (manifestFile.existsAsFile())
+    {
+        const auto result = juce::JSON::parse(manifestFile.loadFileAsString(), previousManifest);
+        if (journalFile.existsAsFile() && (result.failed() || !previousManifest.isObject()))
+            throw std::runtime_error("Cannot recover an export while its manifest is unreadable.");
+    }
+    recoverExport(journalFile, destination, previousManifest, folder.getFileName());
     auto document = object();
     auto profile = object();
     put(document, "sample_rate", sampleRate);
@@ -711,8 +836,18 @@ void Session::exportDataset(bool normalise) const
     put(document, "knob_names", var(names));
     const auto input = readWav(revision(folder, calibration).getChildFile("input.wav"));
     const auto exportId = juce::Uuid().toString();
+    auto journal = object();
+    put(journal, "export_id", exportId);
+    put(journal, "previous_manifest", previousManifest);
+    writeJson(journalFile, journal);
     const auto audioFolder = destination.getChildFile(exportId);
     createDirectory(audioFolder);
+    bool published = false;
+    const juce::ScopeGuard discardIncomplete{[&]
+    {
+        if (!published)
+            audioFolder.deleteRecursively();
+    }};
     const auto fullReference = revision(folder, points.front().recording).getChildFile("input.wav");
     const auto fullInput = readWav(fullReference);
     if (!fullReference.copyFileTo(audioFolder.getChildFile("reference.wav")))
@@ -752,6 +887,8 @@ void Session::exportDataset(bool normalise) const
         if (!recording.getChildFile("input.wav").copyFileTo(audioFolder.getChildFile(inputName)))
             throw std::runtime_error("Cannot export input for take " + takeName.toStdString());
         auto target = readWav(recording.getChildFile("target.wav"));
+        if (target.size() != takeInput.size())
+            throw std::runtime_error("Take " + takeName.toStdString() + " has a target with a different length. Record it again.");
         if (normalise)
             for (auto& sample : target)
                 sample *= scale;
@@ -771,6 +908,10 @@ void Session::exportDataset(bool normalise) const
     put(document, "train", var(train));
     put(document, "test", var(test));
     writeJson(destination.getChildFile("profile.json"), profile);
-    writeJson(destination.getChildFile("manifest.json"), document);
+    writeJson(manifestFile, document);
+    published = true;
+    removePreviousExport(destination, previousManifest, folder.getFileName());
+    if (!journalFile.deleteFile())
+        throw std::runtime_error("The dataset was exported but the pending export record could not be cleared.");
 }
 } // namespace capture

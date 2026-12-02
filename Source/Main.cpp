@@ -626,15 +626,17 @@ private:
                     if (audioReady())
                     {
                         confirmedDeviceRevision = recorder.deviceRevision();
-                        showStep(session ? (allRecorded() && session->hasCalibration() ? Step::exportData : Step::calibration)
-                                         : Step::plan);
+                        showStep(session ? Step::calibration : Step::plan);
                     }
                 }
                 break;
             case Step::plan: createSession(); break;
             case Step::calibration:
                 if (levelCheck == LevelCheck::complete)
-                    showStep(allRecorded() ? Step::exportData : Step::record);
+                {
+                    showStep(allRecorded() && !retakeRequested ? Step::exportData : Step::record);
+                    retakeRequested = false;
+                }
                 else
                     start(true);
                 break;
@@ -664,11 +666,22 @@ private:
         }
         if (step == Step::done || step == Step::exportData)
         {
-            showStep(levelCheck == LevelCheck::complete ? Step::record : Step::calibration);
+            if (levelCheck == LevelCheck::complete)
+                showStep(Step::record);
+            else
+            {
+                retakeRequested = true;
+                showStep(Step::audio);
+            }
             return;
         }
         if (step == Step::record)
         {
+            if (allRecorded())
+            {
+                showStep(Step::exportData);
+                return;
+            }
             levelCheck = LevelCheck::loud;
             showStep(Step::calibration);
             return;
@@ -774,10 +787,11 @@ private:
         calibrationExcerpt = capture::calibrationWindow(sessionStimulus);
         sendLevel.setText(capture::formatDialValue(session->sendDb), false);
         levelCheck = LevelCheck::loud;
+        retakeRequested = false;
         loopMeter = micMeter = 0.0f;
         list.updateContent();
         selectNext();
-        showStep(opened ? Step::audio : Step::calibration);
+        showStep(session->readyToExport() ? Step::exportData : opened ? Step::audio : Step::calibration);
     }
 
     void applySend()
@@ -989,7 +1003,8 @@ private:
     void update()
     {
         const bool ready = session.has_value();
-        sessionTitle.setText(ready ? session->amplifier + "   |   " + juce::String(session->completed()) + " / "
+        const int completed = ready ? session->completed() : 0;
+        sessionTitle.setText(ready ? session->amplifier + "   |   " + juce::String(completed) + " / "
                                    + juce::String(int(session->points.size())) + " takes" : "No session",
                              juce::dontSendNotification);
         openButton.setEnabled(!pending);
@@ -998,7 +1013,7 @@ private:
         loopInput.setEnabled(activeInputs.size() == 2 && !pending);
         ampOutput.setEnabled(activeOutputs.size() == 2 && !pending && !microphoneOnly());
         captureMode.setEnabled(!session && !pending);
-        sendLevel.setEnabled(ready && !pending && session->completed() == 0);
+        sendLevel.setEnabled(ready && !pending && completed == 0);
         backButton.setEnabled(!pending);
         cancelButton.setVisible(pending);
         const bool canRecheck = step == Step::calibration && !pending;
@@ -1052,7 +1067,7 @@ private:
     }
 
     CaptureTheme theme;
-    UpdateCheck updates{"Faverooo/ParametricNAM-Capture", PNAM_BUILD_VERSION};
+    UpdateCheck updates{"Faverooo/ParametricNAM-Capture", PNAM_BUILD_VERSION, PNAM_IS_PRERELEASE};
     capture::Recorder recorder;
     juce::AudioDeviceManager devices;
     juce::AudioDeviceSelectorComponent audioSelector;
@@ -1060,6 +1075,7 @@ private:
     juce::Viewport planViewport, audioViewport;
     juce::StringArray activeInputs, activeOutputs;
     Step step = Step::welcome;
+    bool retakeRequested = false;
     std::optional<capture::Session> session;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::Label title, subtitle, welcomeLead, microphoneHelp, loopbackHelp, sendHelp, nameLabel, controlsLabel, prioritiesLabel, countsLabel,

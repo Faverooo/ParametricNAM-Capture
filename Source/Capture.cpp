@@ -125,19 +125,63 @@ std::vector<float> makeStimulus()
     return signal;
 }
 
-std::vector<float> readWav(const juce::File& file)
+namespace
+{
+struct CheckedWavStream final : juce::FileInputStream
+{
+    using juce::FileInputStream::FileInputStream;
+
+    int read(void* buffer, int bytes) override
+    {
+        const auto count = FileInputStream::read(buffer, bytes);
+        incomplete |= count < bytes;
+        return count;
+    }
+
+    bool setPosition(juce::int64 offset) override
+    {
+        const bool positioned = FileInputStream::setPosition(offset);
+        incomplete |= !positioned;
+        return positioned;
+    }
+
+    bool incomplete = false;
+};
+
+std::unique_ptr<juce::AudioFormatReader> openWav(const juce::File& file)
 {
     juce::WavAudioFormat format;
-    auto stream = file.createInputStream();
-    if (!stream)
+    auto stream = std::make_unique<CheckedWavStream>(file);
+    if (!stream->openedOk())
         throw std::runtime_error("Cannot read the WAV file.");
-    std::unique_ptr<juce::AudioFormatReader> reader(format.createReaderFor(stream.release(), true));
+    const auto rawStream = stream.release();
+    std::unique_ptr<juce::AudioFormatReader> reader(format.createReaderFor(rawStream, true));
     if (!reader || reader->sampleRate != sampleRate || reader->numChannels != 1
         || reader->lengthInSamples < sampleRate * 3 || reader->lengthInSamples > sampleRate * 240)
         throw std::runtime_error("Choose a mono 48 kHz WAV from 3 to 240 seconds.");
+    rawStream->incomplete = false;
+    return reader;
+}
+} // namespace
+
+size_t wavLength(const juce::File& file)
+{
+    const auto reader = openWav(file);
+    juce::AudioBuffer<float> lastFrame(1, 1);
+    if (!reader->read(&lastFrame, 0, 1, reader->lengthInSamples - 1, true, false)
+        || static_cast<CheckedWavStream*>(reader->input)->incomplete)
+        throw std::runtime_error("The WAV file is truncated.");
+    return size_t(reader->lengthInSamples);
+}
+
+std::vector<float> readWav(const juce::File& file)
+{
+    const auto reader = openWav(file);
     juce::AudioBuffer<float> buffer(1, static_cast<int>(reader->lengthInSamples));
     if (!reader->read(&buffer, 0, buffer.getNumSamples(), 0, true, false))
         throw std::runtime_error("Cannot decode the WAV file.");
+    if (static_cast<CheckedWavStream*>(reader->input)->incomplete)
+        throw std::runtime_error("The WAV file is truncated.");
     const auto* samples = buffer.getReadPointer(0);
     const auto* end = samples + buffer.getNumSamples();
     if (!std::all_of(samples, end, [](float sample) { return std::isfinite(sample); }))

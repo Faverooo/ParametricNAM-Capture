@@ -10,9 +10,9 @@
 class UpdateCheck final : private juce::Thread
 {
 public:
-    UpdateCheck(const juce::String& repository, const juce::String& installedVersion)
+    UpdateCheck(const juce::String& repository, const juce::String& installedVersion, bool installedPrerelease)
         : Thread("Check GitHub release"),
-          current(parseVersion(installedVersion)),
+          current(parseVersion(installedVersion)), currentIsPrerelease(installedPrerelease),
           releasePage("https://github.com/" + repository + "/releases/latest"),
           stream(juce::URL("https://api.github.com/repos/" + repository + "/releases/latest"), false)
     {
@@ -41,6 +41,13 @@ public:
     {
         if (version.startsWithChar('v'))
             version = version.substring(1);
+        if (const auto plus = version.indexOfChar('+'); plus >= 0)
+        {
+            const auto metadata = version.substring(plus + 1);
+            if (metadata.isEmpty() || !metadata.containsOnly("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-"))
+                return std::nullopt;
+            version = version.substring(0, plus);
+        }
         const auto parts = juce::StringArray::fromTokens(version, ".", "");
         if (parts.size() != 3)
             return std::nullopt;
@@ -58,6 +65,11 @@ public:
         return result;
     }
 
+    static bool isNewerVersion(const std::array<int, 3>& remote, const std::array<int, 3>& installed, bool installedPrerelease)
+    {
+        return remote > installed || (installedPrerelease && remote == installed);
+    }
+
 private:
     void run() override
     {
@@ -70,7 +82,7 @@ private:
         const auto release = juce::JSON::parse(body.toString());
         const auto tag = release.getProperty("tag_name", {}).toString();
         const auto remote = parseVersion(tag);
-        if (remote && current && *remote > *current)
+        if (remote && current && isNewerVersion(*remote, *current, currentIsPrerelease))
         {
             const std::scoped_lock lock(resultMutex);
             available = tag;
@@ -78,6 +90,7 @@ private:
     }
 
     const std::optional<std::array<int, 3>> current;
+    const bool currentIsPrerelease;
     const juce::String releasePage;
     juce::WebInputStream stream;
     mutable std::mutex resultMutex;

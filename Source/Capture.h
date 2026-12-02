@@ -35,6 +35,7 @@ struct StimulusWindow
 
 StimulusWindow calibrationWindow(std::span<const float> stimulus);
 std::vector<float> makeStimulus();
+size_t wavLength(const juce::File&);
 std::vector<float> readWav(const juce::File&);
 void writeWav(const juce::File&, const std::vector<float>&);
 struct LoopbackSyncError : std::runtime_error

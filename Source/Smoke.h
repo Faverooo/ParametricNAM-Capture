@@ -19,8 +19,13 @@ inline void smokeTest(const juce::File& folder)
 
     const auto older = UpdateCheck::parseVersion("0.2.9");
     const auto newer = UpdateCheck::parseVersion("v0.10.0");
-    check(older && newer && *newer > *older && !UpdateCheck::parseVersion("v1.2.3-beta")
+    check(older && newer && *newer > *older && UpdateCheck::parseVersion("v0.10.0+build.7") == newer
+          && !UpdateCheck::parseVersion("v1.2.3-beta+build.7") && !UpdateCheck::parseVersion("v1.2.3+")
           && !UpdateCheck::parseVersion("v1.2"), "Release version comparison failed.");
+    check(UpdateCheck::isNewerVersion(*newer, *newer, true)
+          && !UpdateCheck::isNewerVersion(*newer, *newer, false)
+          && !UpdateCheck::isNewerVersion(*older, *newer, true),
+          "The stable release did not supersede the prerelease of the same version.");
 
     auto controls = parseControls("gain, Gain, 2, 10, 0.5, 0.2, 1\nbass, Bass, 0, 10, 1");
     auto points = plan(controls, parsePriorities("1, 9.7, *", controls), 7);
@@ -39,6 +44,13 @@ inline void smokeTest(const juce::File& folder)
           && decimalPlan.back().dials.front() == 1.0, "Decimal grid dropped a priority endpoint or interior value.");
     check(parseControls("gain, Gain, 1.1, 1.2, 0.1").size() == 1,
           "Decimal rounding rejected a valid one-step range.");
+    for (const auto* invalid : {"gain, Gain, 0, 2, 1, 0, 1e-50", "gain, Gain, 16777216, 16777217, 1"})
+    {
+        bool rejected = false;
+        try { (void) parseControls(invalid); }
+        catch (const std::runtime_error&) { rejected = true; }
+        check(rejected, "A control range that collapses in PNAM was accepted.");
+    }
     check(formatDialValue(0.0) != formatDialValue(0.0001)
           && formatDialValue(0.1 + 0.2) == "0.3", "Dial display lost precision or exposed rounding noise.");
     const auto priorityGrid = parseControls("gain, Gain, 0, 5, 1");
@@ -161,18 +173,90 @@ inline void smokeTest(const juce::File& folder)
     session.saveTake(0, retake, analysed);
     check(session.points[0].recording != oldRecording, "Retake did not create a revision.");
     auto resumed = Session::open(folder);
-    check(resumed.hasCalibration() && resumed.completed() == int(points.size()), "Session resume failed.");
+    check(resumed.readyToExport(), "A complete session was not ready to export from disk.");
+    const auto recordings = folder.getChildFile("recordings");
+    const auto revisionCount = recordings.findChildFiles(juce::File::findDirectories, false).size();
     resumed.calibrate(reference, aligned, excerpt.start);
+    check(recordings.findChildFiles(juce::File::findDirectories, false).size() == revisionCount,
+          "Rechecking a saved calibration created an unused recording.");
+
+    auto repair = Session::create(folder.getChildFile("repair-reference"), "Reference repair",
+                                  controls, points, stimulus, -6.0);
+    repair.calibrate(reference, aligned, excerpt.start);
+    auto brokenReference = analysed;
+    for (size_t frame = 0; frame < brokenReference.input.size(); ++frame)
+        if (frame < excerpt.start || frame >= excerpt.start + excerpt.length)
+            brokenReference.input[frame] *= -1.0f;
+    repair.saveTake(0, retake, brokenReference);
+    bool blockedByBadReference = false;
+    try { repair.saveTake(1, retake, analysed); }
+    catch (const std::runtime_error&) { blockedByBadReference = true; }
+    check(blockedByBadReference, "The reference repair fixture did not detect mismatched audio.");
+    repair.saveTake(0, retake, analysed);
+    repair.saveTake(1, retake, analysed);
+    check(repair.completed() == 2, "Retaking a bad first take did not repair the loopback reference.");
+
     resumed.exportDataset(true);
     const auto manifest = juce::JSON::parse(resumed.folder.getChildFile("dataset").getChildFile("manifest.json"));
     check(manifest["train"].size() == 6 && manifest["test"].size() == 1, "Export did not preserve the held-out take.");
     const auto referenceFile = resumed.folder.getChildFile("dataset").getChildFile(manifest["x"].toString());
     check(readWav(referenceFile).size() == size_t(n), "Export used the short calibration input as the training reference.");
+    resumed.exportDataset(false);
+    const auto dataset = resumed.folder.getChildFile("dataset");
+    const auto replacementManifest = juce::JSON::parse(dataset.getChildFile("manifest.json"));
+    check(!referenceFile.exists() && dataset.getChildFile(replacementManifest["x"].toString()).existsAsFile()
+              && dataset.findChildFiles(juce::File::findDirectories, false).size() == 1,
+          "Re-export did not replace the previous WAV bundle.");
+    const auto interruptedId = juce::Uuid().toString();
+    const auto incompleteExport = dataset.getChildFile(interruptedId);
+    check(incompleteExport.createDirectory().wasOk()
+              && incompleteExport.getChildFile("reference.wav").replaceWithText("Incomplete export"),
+          "Could not create an interrupted export fixture.");
+    const auto pendingExport = folder.getChildFile(".export-pending.json");
+    check(pendingExport.replaceWithText("{\"export_id\":\"" + interruptedId + "\"}"),
+          "Could not create the pending export record.");
+    resumed.exportDataset();
+    const auto finalManifest = juce::JSON::parse(dataset.getChildFile("manifest.json"));
+    const auto finalReference = dataset.getChildFile(finalManifest["x"].toString());
+    check(!incompleteExport.exists() && !pendingExport.exists() && finalReference.existsAsFile(),
+          "Retry did not remove the interrupted export.");
+    const auto truncatedFile = folder.getChildFile("truncated.wav");
+    check(finalReference.copyFileTo(truncatedFile), "Could not copy a WAV for the truncated fixture.");
+    {
+        auto stream = truncatedFile.createOutputStream();
+        check(stream && stream->setPosition(truncatedFile.getSize() - 3) && stream->truncate().wasOk(),
+              "Could not truncate the final WAV frame.");
+    }
+    bool truncatedLength = false;
+    bool truncatedContent = false;
+    try { (void) wavLength(truncatedFile); }
+    catch (const std::runtime_error&) { truncatedLength = true; }
+    try { (void) readWav(truncatedFile); }
+    catch (const std::runtime_error&) { truncatedContent = true; }
+    check(truncatedLength && truncatedContent, "The truncated WAV was accepted.");
+    const auto replaceableTarget = folder.getChildFile("recordings")
+        .getChildFile(resumed.points[0].recording).getChildFile("target.wav");
+    writeWav(replaceableTarget, std::vector<float>(3 * sampleRate, 0.1f));
+    bool rejectedLength = false;
+    try { resumed.exportDataset(); }
+    catch (const std::runtime_error& error)
+    {
+        rejectedLength = std::string_view(error.what()).find("different length") != std::string_view::npos;
+    }
+    check(rejectedLength && finalReference.existsAsFile(), "Export accepted an in-session target of a different length.");
+    resumed.saveTake(0, retake, analysed);
     const auto missingInput = folder.getChildFile("recordings").getChildFile(resumed.points[0].recording).getChildFile("input.wav");
     check(missingInput.deleteFile(), "Could not create missing recording fixture.");
+    bool failedExport = false;
+    try { resumed.exportDataset(); }
+    catch (const std::runtime_error&) { failedExport = true; }
+    check(failedExport && finalReference.existsAsFile()
+              && dataset.findChildFiles(juce::File::findDirectories, false).size() == 1,
+          "A failed re-export changed the previous WAV bundle or left an incomplete one.");
     auto incomplete = Session::open(folder);
     check(incomplete.completed() == int(points.size()) - 1 && incomplete.points[0].recording.isEmpty(),
           "A take with a missing WAV was not reopened for retake.");
+    check(!incomplete.readyToExport(), "A session with missing audio was ready to export.");
     incomplete.saveTake(0, retake, analysed);
     check(incomplete.completed() == int(points.size()), "Could not retake a missing recording.");
     const auto calibrationMeta = juce::JSON::parse(folder.getChildFile("session.json"));
@@ -184,6 +268,23 @@ inline void smokeTest(const juce::File& folder)
           "A missing calibration did not retain the verified takes.");
     uncalibrated.calibrate(reference, aligned, excerpt.start);
     check(uncalibrated.hasCalibration(), "Could not recover a missing calibration using the surviving takes.");
+    const auto recoveredMetadata = juce::JSON::parse(folder.getChildFile("session.json"));
+    const auto recoveredInput = folder.getChildFile("recordings")
+        .getChildFile(recoveredMetadata["calibration"].toString()).getChildFile("input.wav");
+    check(recoveredInput.replaceWithText("Invalid WAV"), "Could not create corrupt calibration fixture.");
+    auto recovered = Session::open(folder);
+    check(!recovered.hasCalibration() && recovered.completed() == int(points.size()),
+          "An unreadable calibration blocked session recovery.");
+    recovered.calibrate(reference, aligned, excerpt.start);
+    check(recovered.hasCalibration(), "Could not replace the corrupt calibration.");
+    const auto corruptTarget = folder.getChildFile("recordings")
+        .getChildFile(recovered.points[0].recording).getChildFile("target.wav");
+    check(corruptTarget.replaceWithText("Invalid WAV"), "Could not create corrupt target fixture.");
+    auto retakeSession = Session::open(folder);
+    check(retakeSession.completed() == int(points.size()) - 1 && retakeSession.points[0].recording.isEmpty(),
+          "An unreadable take was still marked as complete.");
+    retakeSession.saveTake(0, retake, analysed);
+    check(retakeSession.completed() == int(points.size()), "Could not replace the corrupt take.");
     constexpr int micDelay = 4000;
     auto simulateMic = [&](std::span<const float> audio, float volume, int drift = 0)
     {
